@@ -1,5 +1,5 @@
 [![Build, unit tests, and docs](https://github.com/smdogroup/tacs/actions/workflows/unit_tests.yml/badge.svg)](https://github.com/smdogroup/tacs/actions/workflows/unit_tests.yml)
-[![Code style: black](https://img.shields.io/badge/code%20style-black-000000.svg)](https://github.com/psf/black)
+[![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 
 [![Anaconda-Server Badge](https://anaconda.org/smdogroup/tacs/badges/version.svg)](https://anaconda.org/smdogroup/tacs)
@@ -36,7 +36,7 @@ Kennedy, G. J., "Strategies for adaptive optimization with aggregation constrain
 The easiest way to get started with TACS is through a conda install in an [Anaconda](https://www.anaconda.com/) environment. [Conda packages](https://anaconda.org/smdogroup/tacs) are
 available for MacOS and Linux platforms. To get started, run the following in a conda terminal:
 
-    conda create -n TACS -c conda-forge python=3.10 mamba
+    conda create -n TACS -c conda-forge python=3.11 mamba
     conda activate TACS
     mamba install -c conda-forge -c smdogroup tacs
     
@@ -61,7 +61,13 @@ This will generate a .plt or .vtk file respectively.
 
 # Setting up and installing TACS from source #
 
-In addition to a working implementation of MPI, BLAS and LAPACK, TACS requires Metis 5.1.0 for mesh partitioning. The 5.1.0 version of Metis can be obtained [here](https://src.fedoraproject.org/lookaside/pkgs/metis/metis-5.1.0.tar.gz/5465e67079419a69e0116de24fce58fe/). TACS can optionally use the approximate minimum degree ordering routines from AMD/UFConfig. These were distributed separately, but can now be obtained from SuiteSparse package. If you use AMD, be sure to define the TACS_HAS_AMD_LIBRARY flag within the Makefile.in configuration file.
+In addition to a working implementation of MPI, BLAS and LAPACK, TACS requires Metis 5.1.0 for mesh partitioning. The 5.1.0 version of Metis can be obtained [here](https://src.fedoraproject.org/lookaside/pkgs/metis/metis-5.1.0.tar.gz/5465e67079419a69e0116de24fce58fe/). TACS can optionally use the approximate minimum degree ordering routines from AMD/UFConfig. These were distributed separately, but can now be obtained from SuiteSparse package. If you use AMD, be sure to define the TACS_HAS_AMD_LIBRARY flag within the Makefile.in configuration file. A C++17 compliant compiler is required.
+
+TACS also bundles the [A2D](https://github.com/smdogroup/a2d) header-only automatic differentiation library as a git submodule at `extern/a2d`. The build fetches it automatically the first time you run `make` (or install the Python interface), so a plain `git clone` works. To populate or update it manually, run:
+
+    git submodule update --init
+
+from the root TACS directory.
 
 To convert TACS FH5 output files to tecplot-compatible files, you must install [TecIO](https://tecplot.azureedge.net/products/tecio/2021r2/tecio.tgz). This can be placed in the tacs/extern directory. There is also a FH5 to VTK converter as well that produces (large) ASCII files.
 
@@ -133,8 +139,14 @@ Testflo can be run by calling the following command from TACS' root directory:
    ```
    clang-format --style=Google -i filename.cpp
    ```
-5. Run formatting checks on any modified Python code using [Black](https://black.readthedocs.io/en/stable/). We use version 24.
+5. Run linting and formatting checks on any modified Python code using [Ruff](https://docs.astral.sh/ruff/). The configuration (selected rules, ignores, and formatter settings) lives in the `[tool.ruff]` section of `pyproject.toml`, and both checks are enforced in CI. Run the linter (with autofixes applied) and the formatter from TACS' root directory:
    ```
-   python -m black filename.py
+   ruff check --fix
+   ruff format
+   ```
+   You can check without modifying files (as CI does) by adding `--check` to the format command and omitting `--fix` from the check command:
+   ```
+   ruff check
+   ruff format --check
    ```
 6. If the change is a new feature, make sure that its expected use is described through a docstring and that it is added in a relevant section of the docs
