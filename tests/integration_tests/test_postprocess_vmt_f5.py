@@ -416,40 +416,46 @@ class TestWingboxVMT(unittest.TestCase):
         np.testing.assert_allclose(unswept.force, swept.force)
 
     def test_deduced_axis(self):
-        """The deduced axis runs root to tip at mid chord and mid depth."""
+        """The deduced axis kinks at the planform break, whatever the stations."""
         result = computeVMTFromF5(
             self.data, verticalDir=WINGBOX_VERTICAL, numStations=20
         )
-        # The root shear does not depend on the axis, the torque does
+        # The root cut is the same plane as for the explicit axis, so the root
+        # shear matches while the torque depends on the axis position
         np.testing.assert_allclose(result.V[0], self.result.V[0], rtol=1e-10)
         self.assertNotAlmostEqual(result.T[0], self.result.T[0])
-        # One vertex per station and two rows at every interior vertex
-        self.assertEqual(result.axisPoints.shape, (20, 3))
-        arc = np.concatenate(
-            [
-                [0.0],
-                np.cumsum(np.linalg.norm(np.diff(result.axisPoints, axis=0), axis=1)),
-            ]
+        # Root, planform break and tip at mid chord (spars at x = 1.25 and
+        # 4.0 inboard of z = 1.5, at x = 7.725 and 8.625 at the tip) and
+        # mid depth; two rows at the break
+        np.testing.assert_allclose(
+            result.axisPoints,
+            [[2.625, 0.0, 0.0], [2.625, 0.0, 1.5], [8.175, 0.0, 13.8]],
+            atol=1e-3,
         )
-        np.testing.assert_allclose(np.unique(result.s), arc)
-        self.assertEqual(result.s.shape, (38,))
-        # The span is deduced along z, pointing away from the clamped root.
-        # Mid-chord of the unswept root section (spars at x = 1.25 and 4.0),
-        # mid-chord of the tip (spars at x = 7.725 and 8.625), mid-depth y = 0
-        np.testing.assert_allclose(result.axisPoints[0], [2.625, 0.0, 0.0], atol=1e-4)
-        np.testing.assert_allclose(result.axisPoints[-1], [8.175, 0.0, 13.8], atol=1e-3)
-        np.testing.assert_allclose(result.axisPoints[:, 1], 0.0, atol=1e-3)
-        self.assertTrue(np.all(np.diff(result.axisPoints[:, 2]) > 0.0))
+        np.testing.assert_allclose(result.spanDir, [0.0, 0.0, 1.0])
+        self.assertEqual(result.s.shape, (22,))
+        for numStations in (5, 50):
+            with self.subTest(numStations=numStations):
+                other = computeVMTFromF5(
+                    self.data, verticalDir=WINGBOX_VERTICAL, numStations=numStations
+                )
+                np.testing.assert_allclose(other.axisPoints, result.axisPoints)
+                np.testing.assert_allclose(other.localForce[0], result.localForce[0])
+                np.testing.assert_allclose(other.localMoment[0], result.localMoment[0])
+        # Loads on both sides of the break: the same free body in two frames
+        kink = np.flatnonzero(result.segment == 1)[0]
+        np.testing.assert_allclose(result.s[kink - 1], result.s[kink])
+        np.testing.assert_allclose(result.force[kink - 1], result.force[kink])
+        np.testing.assert_allclose(result.moment[kink - 1], result.moment[kink])
+        self.assertNotAlmostEqual(result.T[kink - 1], result.T[kink])
         # The chord fraction is measured from the leading (front, smaller x) spar
         front = computeVMTFromF5(
-            self.data,
-            verticalDir=WINGBOX_VERTICAL,
-            chordFraction=0.0,
-            numStations=20,
+            self.data, verticalDir=WINGBOX_VERTICAL, chordFraction=0.0, numStations=20
         )
         np.testing.assert_allclose(
-            front.axisPoints[[0, -1], 0], [1.25, 7.725], atol=1e-3
+            front.axisPoints[:, 0], [1.25, 1.25, 7.725], atol=1e-3
         )
+        # The span is deduced along z, pointing away from the clamped root
         explicitSpan = computeVMTFromF5(
             self.data,
             verticalDir=WINGBOX_VERTICAL,
@@ -457,6 +463,11 @@ class TestWingboxVMT(unittest.TestCase):
             numStations=20,
         )
         np.testing.assert_allclose(explicitSpan.axisPoints, result.axisPoints)
+        # A tolerance above the 23 degree sweep change straightens the axis
+        straight = computeVMTFromF5(
+            self.data, verticalDir=WINGBOX_VERTICAL, angleTol=45.0, numStations=20
+        )
+        self.assertEqual(straight.axisPoints.shape, (2, 3))
         # The envelope of several cases works on the shared deduced axis
         results = computeVMTCases(
             [self.f5, self.f5Pushover], verticalDir=WINGBOX_VERTICAL, numStations=20
@@ -659,6 +670,7 @@ class TestWingboxVMT(unittest.TestCase):
         with open(csv) as fp:
             meta = [line for line in fp.read().splitlines() if line.startswith("#")]
         self.assertIn("# chordFraction=0.25", meta)
+        self.assertIn("# angleTol=3.0", meta)
         self.assertIn("# spanDir=[0.0, 0.0, 1.0]", meta)
         table = readCsv(csv)
         result = computeVMTFromF5(
@@ -690,10 +702,14 @@ class TestWingboxVMT(unittest.TestCase):
             main(self._cliArgs(self.f5, axis=False) + ["--span-dir", "0", "1", "0"]),
             2,
         )
-        for bad in ("nan", "abc"):
-            with self.subTest(bad=bad):
+        for flag, bad in (
+            ("--chord-fraction", "nan"),
+            ("--chord-fraction", "abc"),
+            ("--angle-tol", "0"),
+        ):
+            with self.subTest(flag=flag, bad=bad):
                 with self.assertRaises(SystemExit):
-                    main([self.f5, "--chord-fraction", bad])
+                    main([self.f5, flag, bad])
 
 
 if __name__ == "__main__":

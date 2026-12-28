@@ -111,6 +111,16 @@ def buildParser():
         ),
     )
     parser.add_argument(
+        "--angle-tol",
+        type=_positiveFloat,
+        default=3.0,
+        metavar="DEGREES",
+        help=(
+            "smallest change of planform edge direction that gives the deduced "
+            "beam axis a vertex; ignored with --axis (default 3)"
+        ),
+    )
+    parser.add_argument(
         "--num-stations", type=int, default=20, help="number of stations (default 20)"
     )
     parser.add_argument(
@@ -212,7 +222,7 @@ def _parseAxis(coords):
 
 def _resolveAxis(data, components, args, meta):
     """
-    Return the beam axis, stations and span direction: from ``--axis`` and
+    Return the beam axis and span direction: from ``--axis`` and
     ``--span-dir``, or deduced from the mesh.
 
     A deduced axis is reported on stdout and in ``meta`` together with the
@@ -220,23 +230,25 @@ def _resolveAxis(data, components, args, meta):
     """
     axisPts = _parseAxis(args.axis)
     if axisPts is not None:
-        return axisPts, None, args.span_dir
-    _, X, _, _, reactionMask, _, nodeMask = _loadCase(
+        return axisPts, args.span_dir
+    _, X, _, _, reactionMask, elemMask, nodeMask = _loadCase(
         data, components, False if args.no_reactions else None
     )
-    axisPts, stations, spanDir = _deduceAxisForCase(
+    axisPts, spanDir = _deduceAxisForCase(
+        data,
         X,
+        elemMask,
         nodeMask,
         reactionMask,
-        args.vertical_dir,
-        {"stationMode": args.station_mode},
+        verticalDir=args.vertical_dir,
         spanDir=args.span_dir,
         chordFraction=args.chord_fraction,
         chordDir=args.chord_dir,
-        numStations=args.num_stations,
+        angleTol=args.angle_tol,
     )
     meta["spanDir"] = spanDir.tolist()
     meta["chordFraction"] = args.chord_fraction
+    meta["angleTol"] = args.angle_tol
     if args.chord_dir is not None:
         meta["chordDir"] = list(args.chord_dir)
     meta["axisPoints"] = axisPts.tolist()
@@ -244,7 +256,7 @@ def _resolveAxis(data, components, args, meta):
         f"deduced beam axis along span direction {spanDir.tolist()} with vertices "
         f"{np.array2string(axisPts, precision=4, separator=', ')}\n"
     )
-    return axisPts, stations, spanDir
+    return axisPts, spanDir
 
 
 def _withSuffix(fileName, suffix):
@@ -354,7 +366,7 @@ def main(argv=None):
             return 0
         components = _parseComponents(args.components)
         meta = {"verticalDir": list(args.vertical_dir), "components": components}
-        axisPts, stations, spanDir = _resolveAxis(data, components, args, meta)
+        axisPts, spanDir = _resolveAxis(data, components, args, meta)
 
         results = computeVMTCases(
             [data, *args.f5Files[1:]],
@@ -365,7 +377,6 @@ def main(argv=None):
             components=components,
             includeReactions=False if args.no_reactions else None,
             spanDir=spanDir,
-            stations=stations,
             stationMode=args.station_mode,
         )
         results = {

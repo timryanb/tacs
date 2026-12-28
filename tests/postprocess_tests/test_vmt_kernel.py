@@ -98,12 +98,6 @@ def lineModel(X, loads=None, reactions=None):
     )
 
 
-def arcLength(axisPts):
-    return np.concatenate(
-        [[0.0], np.cumsum(np.linalg.norm(np.diff(axisPts, axis=0), axis=1))]
-    )
-
-
 class TestComputeVMT(unittest.TestCase):
     """The kernel on a straight axis: free-body sums, frames and options."""
 
@@ -475,132 +469,152 @@ class TestKinkedAxis(unittest.TestCase):
                 np.testing.assert_allclose(result.localForce[-1], ref.localForce[-1])
 
 
-def taperedPlanform(rows=11):
+def taperedPlanform(rows=11, sweep=0.2):
     """
     Nodes of a swept, tapered box: span along y from 0 to 10, leading edge
-    x = 0.2 y, trailing edge x = 2 + 0.1 y, two skins at z = -0.1 and 0.1.
+    x = sweep y, trailing edge x = 2 + 0.1 y, two skins at z = -0.1 and 0.1.
     """
     X = []
     for y in np.linspace(0.0, 10.0, rows):
-        for x in np.linspace(0.2 * y, 2.0 + 0.1 * y, 5):
+        for x in np.linspace(sweep * y, 2.0 + 0.1 * y, 5):
             for z in (-0.1, 0.1):
                 X.append([x, y, z])
     return np.array(X)
 
 
+def kinkedPlanform(rows=41, noise=0.0, seed=0):
+    """
+    Nodes of a box with a planform break at y = 5: the leading edge runs
+    x = 0.2 y then 1 + 0.6 (y - 5), the trailing edge x = 3 + 0.1 y then
+    3.5 + 0.5 (y - 5); depth grows from 0.2 at the root to 0.4 at the tip.
+    """
+    rng = np.random.default_rng(seed)
+    X = []
+    for y in np.linspace(0.0, 10.0, rows):
+        le = 0.2 * y if y <= 5.0 else 1.0 + 0.6 * (y - 5.0)
+        te = 3.0 + 0.1 * y if y <= 5.0 else 3.5 + 0.5 * (y - 5.0)
+        depth = 0.1 + 0.01 * y
+        for x in np.linspace(le, te, 6):
+            for z in (-depth, depth):
+                X.append([x, y, z])
+    X = np.array(X)
+    X[:, 0] += noise * rng.normal(size=X.shape[0])
+    return X
+
+
+KINK_QUARTER_CHORD = [[0.75, 0.0, 0.0], [1.625, 5.0, 0.0], [4.5, 10.0, 0.0]]
+
+
 class TestDeduceVMTAxis(unittest.TestCase):
-    """Axis deduction on a synthetic swept, tapered planform."""
+    """Axis deduction on synthetic planforms with known edges."""
 
     def setUp(self):
         warnings.simplefilter("ignore", UserWarning)
         self.X = taperedPlanform()
-        self.y = np.linspace(0.0, 10.0, 11)
 
-    def test_default_directions_and_fraction(self):
-        """The span is deduced as +y and the axis follows the mid chord."""
-        axisPts, stations, spanDir = deduceVMTAxis(self.X, numStations=11)
-        y = self.y
-        expected = np.column_stack([0.2 * y + 0.5 * (2.0 - 0.1 * y), y, 0.0 * y])
-        np.testing.assert_allclose(axisPts, expected, atol=1e-12)
-        np.testing.assert_allclose(stations, arcLength(axisPts))
+    def test_straight_edges_give_two_vertices(self):
+        """Straight edges give a two-point axis at the mid chord of root and tip."""
+        axisPts, spanDir = deduceVMTAxis(self.X)
+        np.testing.assert_allclose(
+            axisPts, [[1.0, 0.0, 0.0], [2.5, 10.0, 0.0]], atol=1e-9
+        )
         np.testing.assert_allclose(spanDir, [0.0, 1.0, 0.0])
+        for rows in (2, 3, 41):
+            with self.subTest(rows=rows):
+                axisPts, _ = deduceVMTAxis(taperedPlanform(rows))
+                np.testing.assert_allclose(
+                    axisPts, [[1.0, 0.0, 0.0], [2.5, 10.0, 0.0]], atol=1e-9
+                )
 
     def test_chord_fraction_from_leading_edge(self):
         """The chord fraction is measured from the leading edge (smaller x)."""
-        y = self.y
-        leading = 0.2 * y
-        chord = 2.0 - 0.1 * y
         cases = {
-            # spanDir: the x coordinate of the quarter-chord axis, root to tip
-            (0.0, 1.0, 0.0): leading + 0.25 * chord,
-            (0.0, -1.0, 0.0): (leading + 0.25 * chord)[::-1],
+            # spanDir: quarter-chord x at the first and last vertex
+            (0.0, 1.0, 0.0): [0.5, 2.25],
+            (0.0, -1.0, 0.0): [2.25, 0.5],
         }
         for spanDir, expectedX in cases.items():
             with self.subTest(spanDir=spanDir):
-                axisPts, _, _ = deduceVMTAxis(
-                    self.X, spanDir=spanDir, chordFraction=0.25, numStations=11
-                )
-                np.testing.assert_allclose(axisPts[:, 0], expectedX)
+                axisPts, _ = deduceVMTAxis(self.X, spanDir=spanDir, chordFraction=0.25)
+                self.assertEqual(axisPts.shape, (2, 3))
+                np.testing.assert_allclose(axisPts[:, 0], expectedX, atol=1e-9)
         # The span direction need not be perpendicular to the vertical direction
-        skew, _, _ = deduceVMTAxis(
-            self.X, spanDir=(0.0, 1.0, 0.3), chordFraction=0.25, numStations=11
-        )
-        np.testing.assert_allclose(skew[:, 0], leading + 0.25 * chord, atol=0.05)
+        skew, _ = deduceVMTAxis(self.X, spanDir=(0.0, 1.0, 0.3), chordFraction=0.25)
+        np.testing.assert_allclose(skew[:, 0], [0.5, 2.25], atol=0.05)
         # Vertical along +y turns the chord into the x-z plane: still from the
         # smaller x
         tall = self.X[:, [0, 2, 1]]
-        axisPts, _, _ = deduceVMTAxis(
-            tall, verticalDir=(0.0, 1.0, 0.0), chordFraction=0.0, numStations=11
-        )
-        np.testing.assert_allclose(axisPts[:, 0], leading, atol=1e-12)
-        np.testing.assert_allclose(axisPts[:, 2], y)
+        axisPts, _ = deduceVMTAxis(tall, verticalDir=(0.0, 1.0, 0.0), chordFraction=0.0)
+        np.testing.assert_allclose(axisPts[:, 0], [0.0, 2.0], atol=1e-9)
+        np.testing.assert_allclose(axisPts[:, 2], [0.0, 10.0])
         # With the span along x the chord has no x component and runs along
         # +y by convention; chordDir picks the other sense
         wide = self.X[:, [1, 0, 2]]
-        axisPts, _, _ = deduceVMTAxis(wide, chordFraction=0.0, numStations=11)
-        np.testing.assert_allclose(axisPts[:, 1], leading, atol=1e-12)
-        axisPts, _, _ = deduceVMTAxis(
-            wide, chordFraction=0.0, chordDir=(0.0, -1.0, 0.0), numStations=11
-        )
-        np.testing.assert_allclose(axisPts[:, 1], leading + chord, atol=1e-12)
+        axisPts, _ = deduceVMTAxis(wide, chordFraction=0.0)
+        np.testing.assert_allclose(axisPts[:, 1], [0.0, 2.0], atol=1e-9)
+        axisPts, _ = deduceVMTAxis(wide, chordFraction=0.0, chordDir=(0.0, -1.0, 0.0))
+        np.testing.assert_allclose(axisPts[:, 1], [2.0, 3.0], atol=1e-9)
         # chordDir only picks the sense: a skewed one gives the same axis
-        skewed, _, _ = deduceVMTAxis(
-            wide, chordFraction=0.0, chordDir=(0.5, -1.0, 0.3), numStations=11
-        )
+        skewed, _ = deduceVMTAxis(wide, chordFraction=0.0, chordDir=(0.5, -1.0, 0.3))
         np.testing.assert_allclose(skewed, axisPts)
 
     def test_span_direction_from_extent_and_root(self):
         """Without spanDir the longest extent is the span, oriented by rootMask."""
         wide = self.X[:, [1, 0, 2]]  # span along x
-        axisPts, _, spanDir = deduceVMTAxis(wide, numStations=11)
+        axisPts, spanDir = deduceVMTAxis(wide)
         np.testing.assert_allclose(spanDir, [1.0, 0.0, 0.0])
-        np.testing.assert_allclose(axisPts[:, 0], self.y)
+        np.testing.assert_allclose(axisPts[:, 0], [0.0, 10.0])
         root = wide[:, 0] >= 10.0 - 1e-12
-        axisPts, _, spanDir = deduceVMTAxis(wide, numStations=11, rootMask=root)
+        axisPts, spanDir = deduceVMTAxis(wide, rootMask=root)
         np.testing.assert_allclose(spanDir, [-1.0, 0.0, 0.0])
-        np.testing.assert_allclose(axisPts[:, 0], self.y[::-1])
+        np.testing.assert_allclose(axisPts[:, 0], [10.0, 0.0])
         # The largest extent along the vertical direction is ignored
         tall = np.vstack([self.X, [[1.0, 5.0, -30.0]]])
-        _, _, spanDir = deduceVMTAxis(tall, numStations=3)
+        _, spanDir = deduceVMTAxis(tall)
         np.testing.assert_allclose(spanDir, [0.0, 1.0, 0.0])
         # An all-false root mask leaves the orientation alone
-        _, _, spanDir = deduceVMTAxis(
-            wide, numStations=3, rootMask=np.zeros(len(wide), dtype=bool)
-        )
+        _, spanDir = deduceVMTAxis(wide, rootMask=np.zeros(len(wide), dtype=bool))
         np.testing.assert_allclose(spanDir, [1.0, 0.0, 0.0])
 
-    def test_midpoint_mode_extends_to_root_and_tip(self):
-        axisPts, stations, _ = deduceVMTAxis(
-            self.X, numStations=5, stationMode="midpoint"
-        )
-        self.assertEqual(axisPts.shape, (7, 3))
-        np.testing.assert_allclose(axisPts[:, 1], [0.0, 1.0, 3.0, 5.0, 7.0, 9.0, 10.0])
-        self.assertEqual(stations.shape, (5,))
-        self.assertGreater(stations[0], 0.0)
-        self.assertLess(stations[-1], arcLength(axisPts)[-1])
-        single, stations, _ = deduceVMTAxis(self.X, numStations=1)
-        self.assertEqual(single.shape, (2, 3))
-        np.testing.assert_allclose(stations, [0.0])
-
-    def test_empty_bins_are_widened(self):
-        rows = self.X[(self.X[:, 1] == 0.0) | (self.X[:, 1] == 10.0)]
-        axisPts, _, _ = deduceVMTAxis(rows, numStations=5)
-        self.assertTrue(np.all(np.isfinite(axisPts)))
-        np.testing.assert_allclose(axisPts[:, 1], np.linspace(0.0, 10.0, 5))
-        self.assertTrue(np.all(axisPts[:, 0] >= 1.0))
-        self.assertTrue(np.all(axisPts[:, 0] <= 2.5))
+    def test_kinked_planform(self):
+        """A planform break gives a vertex at the break for any sampling."""
+        cases = [
+            # (rows, numSamples, nodeSpacing)
+            (41, 100, None),
+            (41, 50, None),
+            (41, 200, None),
+            (41, 100, 0.25),
+            (11, 100, None),
+            (6, 100, None),
+        ]
+        for rows, numSamples, spacing in cases:
+            with self.subTest(rows=rows, numSamples=numSamples, nodeSpacing=spacing):
+                axisPts, _ = deduceVMTAxis(
+                    kinkedPlanform(rows),
+                    chordFraction=0.25,
+                    numSamples=numSamples,
+                    nodeSpacing=spacing,
+                )
+                np.testing.assert_allclose(
+                    axisPts[:, :2], np.array(KINK_QUARTER_CHORD)[:, :2], atol=1e-6
+                )
+                np.testing.assert_allclose(axisPts[:, 2], 0.0, atol=1e-9)
+        # Coordinate noise of a quarter percent of the chord moves the kink little
+        axisPts, _ = deduceVMTAxis(kinkedPlanform(41, noise=0.005), chordFraction=0.25)
+        np.testing.assert_allclose(axisPts, KINK_QUARTER_CHORD, atol=0.05)
+        # A tolerance above the break angles (about 20 degrees) straightens it
+        axisPts, _ = deduceVMTAxis(kinkedPlanform(), chordFraction=0.25, angleTol=40.0)
+        self.assertEqual(axisPts.shape, (2, 3))
 
     def test_node_mask(self):
         mask = self.X[:, 1] <= 5.0
-        masked, _, _ = deduceVMTAxis(self.X, numStations=6, nodeMask=mask)
-        direct, _, _ = deduceVMTAxis(self.X[mask], numStations=6)
+        masked, _ = deduceVMTAxis(self.X, nodeMask=mask)
+        direct, _ = deduceVMTAxis(self.X[mask])
         np.testing.assert_allclose(masked, direct)
         self.assertAlmostEqual(masked[-1, 1], 5.0)
         # rootMask is given over all nodes, like nodeMask
         root = self.X[:, 1] >= 5.0
-        _, _, spanDir = deduceVMTAxis(
-            self.X, numStations=6, nodeMask=mask, rootMask=root
-        )
+        _, spanDir = deduceVMTAxis(self.X, nodeMask=mask, rootMask=root)
         np.testing.assert_allclose(spanDir, [0.0, -1.0, 0.0])
 
     def test_invalid_input(self):
@@ -610,8 +624,9 @@ class TestDeduceVMTAxis(unittest.TestCase):
             "zero span": dict(spanDir=(0.0, 0.0, 0.0)),
             "text fraction": dict(chordFraction="abc"),
             "nan fraction": dict(chordFraction=np.nan),
-            "no stations": dict(numStations=0),
-            "bad mode": dict(stationMode="nope"),
+            "zero angle": dict(angleTol=0.0),
+            "one sample": dict(numSamples=1),
+            "negative spacing": dict(nodeSpacing=-1.0),
             "empty mask": dict(nodeMask=np.zeros(X.shape[0], dtype=bool)),
             "wrong root mask": dict(rootMask=[True]),
             "zero chord dir": dict(chordDir=(0.0, 0.0, 0.0)),
@@ -625,7 +640,7 @@ class TestDeduceVMTAxis(unittest.TestCase):
         # still found along its chord when none is given
         with self.assertRaises(ValueError):
             deduceVMTAxis(X[X[:, 1] == 0.0], spanDir=(0.0, 1.0, 0.0))
-        _, _, spanDir = deduceVMTAxis(X[X[:, 1] == 0.0], numStations=2)
+        _, spanDir = deduceVMTAxis(X[X[:, 1] == 0.0])
         np.testing.assert_allclose(spanDir, [1.0, 0.0, 0.0])
         with self.assertRaises(ValueError):
             deduceVMTAxis(np.full((3, 3), np.nan))
@@ -686,14 +701,15 @@ class TestF5FrontEnd(unittest.TestCase):
             with self.subTest(name):
                 result = computeVMTFromF5(model, numStations=3)
                 np.testing.assert_allclose(
-                    result.axisPoints[[0, -1], 1],
+                    result.axisPoints[:, 1],
                     [0.0, 10.0] if name == "plain" else [10.0, 0.0],
                 )
-                # Three vertices give two segments and a doubled middle row
-                np.testing.assert_allclose(result.V, [-4.0 * P] * 3 + [0.0])
-                np.testing.assert_array_equal(result.segment, [0, 0, 1, 1])
+                np.testing.assert_allclose(result.axisPoints[:, 0], 1.0)
+                np.testing.assert_allclose(result.V, [-4.0 * P] * 2 + [0.0])
+                np.testing.assert_array_equal(result.segment, 0)
                 np.testing.assert_allclose(
-                    np.unique(result.s), arcLength(result.axisPoints)
+                    result.spanDir,
+                    [0.0, 1.0, 0.0] if name == "plain" else [0.0, -1.0, 0.0],
                 )
         results = computeVMTCases([data, data], names=["a", "a"], numStations=3)
         self.assertEqual(list(results), ["a", "a_2"])
@@ -701,6 +717,18 @@ class TestF5FrontEnd(unittest.TestCase):
         np.testing.assert_allclose(
             results["a"].V, computeVMTFromF5(data, numStations=3).V
         )
+        # The root loads of a swept deduced axis do not depend on the stations,
+        # and the root supports stay inboard of the root cut
+        swept = lineModel(X + np.outer(X[:, 1], [0.4, 0.0, 0.0]), F, R)
+        ref = computeVMTFromF5(swept, numStations=2)
+        self.assertEqual(ref.axisPoints.shape, (2, 3))
+        np.testing.assert_allclose(ref.V, [-4.0 * P, 0.0])
+        for numStations in (3, 7, 50):
+            with self.subTest(numStations=numStations):
+                result = computeVMTFromF5(swept, numStations=numStations)
+                np.testing.assert_allclose(result.axisPoints, ref.axisPoints)
+                np.testing.assert_allclose(result.localForce[0], ref.localForce[0])
+                np.testing.assert_allclose(result.localMoment[0], ref.localMoment[0])
         with self.assertRaises(ValueError):
             computeVMTCases([data], names=["a", "b"])
         with self.assertRaises(ValueError):
