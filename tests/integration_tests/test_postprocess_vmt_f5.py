@@ -365,8 +365,8 @@ class TestWingboxVMT(unittest.TestCase):
         kink = np.flatnonzero(result.segment == 1)[0]
         self.assertEqual(result.segment[kink - 1], 0)
         np.testing.assert_allclose(result.s[kink - 1], result.s[kink])
-        # The two rows cut the box with different planes and resolve the
-        # resultants in different frames; each row is self-consistent
+        # The two rows share the free body and resolve it in different
+        # frames; each row is self-consistent
         self.assertGreater(
             np.arccos(result.tangent[kink - 1] @ result.tangent[kink]), 0.3
         )
@@ -380,8 +380,40 @@ class TestWingboxVMT(unittest.TestCase):
                 np.linalg.norm(result.localForce[row]),
                 np.linalg.norm(result.force[row]),
             )
-        # Away from the kink the shear force is continuous
-        np.testing.assert_allclose(result.V[kink - 1], result.V[kink], rtol=0.1)
+        # The same free body: the shear force is continuous across the kink
+        np.testing.assert_allclose(result.force[kink - 1], result.force[kink])
+        np.testing.assert_allclose(result.V[kink - 1], result.V[kink])
+
+    def test_swept_axis_root_loads_with_reactions(self):
+        """A straight axis along the swept mid-chord keeps the supports inboard."""
+        axis = [[2.625, 0.0, 0.0], [8.175, 0.0, 13.8]]
+        swept = computeVMTFromF5(
+            self.data, axis, verticalDir=WINGBOX_VERTICAL, numStations=20
+        )
+        self.assertTrue(swept.includeReactions)
+        np.testing.assert_allclose(swept.spanDir, [0.0, 0.0, 1.0])
+        # Root shear equals the applied load, as on the unswept axis, with or
+        # without the reactions of the root rib
+        np.testing.assert_allclose(swept.V[0], self.result.V[0], rtol=1e-10)
+        without = computeVMTFromF5(
+            self.data,
+            axis,
+            verticalDir=WINGBOX_VERTICAL,
+            numStations=20,
+            includeReactions=False,
+        )
+        np.testing.assert_allclose(swept.localForce, without.localForce)
+        np.testing.assert_allclose(swept.localMoment, without.localMoment)
+        np.testing.assert_allclose(swept.V[-1], 0.0)
+        # The cuts are the same planes as on the unswept axis, so the free
+        # bodies match at equal span coordinate
+        unswept = computeVMTFromF5(
+            self.data,
+            WINGBOX_AXIS,
+            verticalDir=WINGBOX_VERTICAL,
+            stations=swept.stationPoints[:, 2],
+        )
+        np.testing.assert_allclose(unswept.force, swept.force)
 
     def test_deduced_axis(self):
         """The deduced axis runs root to tip at mid chord and mid depth."""

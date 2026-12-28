@@ -83,9 +83,10 @@ def buildParser():
         nargs=3,
         metavar=("X", "Y", "Z"),
         help=(
-            "span direction from root to tip used to deduce the beam axis when "
-            "--axis is not given (default: the global axis with the largest "
-            "extent of the mesh, pointing away from the supports)"
+            "span direction from root to tip; the cut planes are perpendicular "
+            "to it and it orients the deduced beam axis when --axis is not given "
+            "(default: the global axis with the largest extent of the mesh, "
+            "pointing away from the supports, or of the given axis)"
         ),
     )
     parser.add_argument(
@@ -211,14 +212,15 @@ def _parseAxis(coords):
 
 def _resolveAxis(data, components, args, meta):
     """
-    Return the beam axis and stations: from ``--axis``, or deduced from the mesh.
+    Return the beam axis, stations and span direction: from ``--axis`` and
+    ``--span-dir``, or deduced from the mesh.
 
     A deduced axis is reported on stdout and in ``meta`` together with the
     span direction that was used.
     """
     axisPts = _parseAxis(args.axis)
     if axisPts is not None:
-        return axisPts, None
+        return axisPts, None, args.span_dir
     _, X, _, _, reactionMask, _, nodeMask = _loadCase(
         data, components, False if args.no_reactions else None
     )
@@ -242,7 +244,7 @@ def _resolveAxis(data, components, args, meta):
         f"deduced beam axis along span direction {spanDir.tolist()} with vertices "
         f"{np.array2string(axisPts, precision=4, separator=', ')}\n"
     )
-    return axisPts, stations
+    return axisPts, stations, spanDir
 
 
 def _withSuffix(fileName, suffix):
@@ -352,7 +354,7 @@ def main(argv=None):
             return 0
         components = _parseComponents(args.components)
         meta = {"verticalDir": list(args.vertical_dir), "components": components}
-        axisPts, stations = _resolveAxis(data, components, args, meta)
+        axisPts, stations, spanDir = _resolveAxis(data, components, args, meta)
 
         results = computeVMTCases(
             [data, *args.f5Files[1:]],
@@ -362,6 +364,7 @@ def main(argv=None):
             numStations=args.num_stations,
             components=components,
             includeReactions=False if args.no_reactions else None,
+            spanDir=spanDir,
             stations=stations,
             stationMode=args.station_mode,
         )

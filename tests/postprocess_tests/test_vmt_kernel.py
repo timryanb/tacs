@@ -250,15 +250,45 @@ class TestComputeVMT(unittest.TestCase):
             computeVMT(TIP, UP, STRAIGHT_AXIS, verticalDir=(1.0, 0.0, 0.0))
         self.assertIn("segment 0", str(ctx.exception))
 
-    def test_projection_clamps_and_kink_tie(self):
-        """Node arc lengths are those of the closest axis point, clamped at the ends."""
-        axis = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0]]
-        X = [[-3.0, 1.0, 0.0], [10.0, 12.0, 0.5], [12.0, -2.0, 0.0], [5.0, 3.0, 0.0]]
-        result = computeVMT(X, np.zeros((4, 3)), axis, numStations=2)
-        self.assertEqual(result.nodeS[0], 0.0)
-        self.assertEqual(result.nodeS[1], 20.0)
-        self.assertEqual(result.nodeS[2], 10.0)
-        self.assertAlmostEqual(result.nodeS[3], 5.0)
+    def test_cuts_are_planes_of_constant_span(self):
+        """Nodes are sorted by span coordinate alone, whatever the local sweep."""
+        axis = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [20.0, 10.0, 0.0]]
+        # Behind the kink, ahead of the kink and beside the swept segment
+        X = [[12.0, -5.0, 0.0], [9.0, 8.0, 0.0], [16.0, 0.0, 0.0], [-3.0, 1.0, 0.5]]
+        F = [
+            [0.0, 0.0, P],
+            [0.0, 0.0, 2.0 * P],
+            [0.0, 0.0, 4.0 * P],
+            [0.0, 0.0, 8.0 * P],
+        ]
+        stations = [0.0, 10.0, 10.0 + 5.0 * np.sqrt(2.0), 10.0 + 10.0 * np.sqrt(2.0)]
+        result = computeVMT(X, F, axis, stations=stations)
+        np.testing.assert_allclose(result.spanDir, [1.0, 0.0, 0.0])
+        np.testing.assert_allclose(result.nodeSpan, [12.0, 9.0, 16.0, -3.0])
+        # Rows at x = 0, 10 (twice), 15 and 20
+        np.testing.assert_allclose(
+            result.stationPoints[:, 0], [0.0, 10.0, 10.0, 15.0, 20.0]
+        )
+        np.testing.assert_allclose(
+            result.V, [-7.0 * P, -5.0 * P, -5.0 * P, -4.0 * P, 0.0]
+        )
+        # The sense of spanDir is taken from the axis; a skewed one is allowed
+        flipped = computeVMT(X, F, axis, stations=stations, spanDir=(-1.0, 0.0, 0.0))
+        np.testing.assert_allclose(flipped.V, result.V)
+        skewed = computeVMT(X, F, axis, stations=stations, spanDir=(1.0, 0.2, 0.0))
+        np.testing.assert_allclose(skewed.spanDir, [1.0, 0.2, 0.0] / np.sqrt(1.04))
+        with self.assertRaises(ValueError):
+            computeVMT(X, F, STRAIGHT_AXIS, spanDir=(0.0, 1.0, 0.0))
+
+    def test_swept_root_keeps_supports_inboard(self):
+        """Supports on the root rib of a swept axis are never outboard of the root."""
+        axis = [[0.0, 0.0, 0.0], [5.0, 10.0, 0.0]]
+        X = [[-2.0, 0.0, 0.0], [2.0, 0.0, 0.0], [5.0, 10.0, 0.0]]
+        F = [[0.0, 0.0, -P], [0.0, 0.0, -P], [0.0, 0.0, 2.0 * P]]
+        result = computeVMT(X, F, axis, numStations=3)
+        np.testing.assert_allclose(result.spanDir, [0.0, 1.0, 0.0])
+        np.testing.assert_allclose(result.V, [-2.0 * P, -2.0 * P, 0.0])
+        np.testing.assert_allclose(result.force[0], [0.0, 0.0, 2.0 * P])
 
     def test_station_tolerance(self):
         """Nodes within stationTol of the cut plane count as inboard."""
@@ -303,7 +333,7 @@ class TestComputeVMT(unittest.TestCase):
         F = [[0.0, 0.0, P], [0.0, 0.0, 7.0 * P]]
         result = computeVMT(X, F, STRAIGHT_AXIS, numStations=2, nodeMask=[True, False])
         np.testing.assert_allclose(result.V, [-P, 0.0])
-        self.assertEqual(result.nodeS.shape, (1,))
+        self.assertEqual(result.nodeSpan.shape, (1,))
 
     def test_scale_result(self):
         """Scaling converts units consistently and records the length factor."""
@@ -311,7 +341,7 @@ class TestComputeVMT(unittest.TestCase):
         self.assertIs(scaleVMTResult(result), result)
         scaled = scaleVMTResult(result, forceScale=2.0, lengthScale=3.0)
         np.testing.assert_allclose(scaled.s, 3.0 * result.s)
-        np.testing.assert_allclose(scaled.nodeS, 3.0 * result.nodeS)
+        np.testing.assert_allclose(scaled.nodeSpan, 3.0 * result.nodeSpan)
         np.testing.assert_allclose(scaled.V, 2.0 * result.V)
         np.testing.assert_allclose(scaled.M, 6.0 * result.M)
         np.testing.assert_allclose(scaled.T, 6.0 * result.T)
@@ -374,7 +404,7 @@ class TestKinkedAxis(unittest.TestCase):
         self.tip = [[20.0, 10.0, 0.0]]
 
     def test_two_rows_at_the_kink(self):
-        """The kink gets one row per segment, with that segment's frame and cut."""
+        """The kink gets one row per segment, the same free body in that segment's frame."""
         stations = [0.0, 5.0, 10.0, 10.0 + 0.5 * self.L1, 10.0 + self.L1]
         result = computeVMT(self.tip, UP, self.axis, stations=stations)
         np.testing.assert_allclose(

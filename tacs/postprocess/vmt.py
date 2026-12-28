@@ -11,11 +11,13 @@ Method
 ------
 The beam axis is a polyline of ``npts`` vertices from root to tip, so it has
 ``npts - 1`` straight segments. A station is a point on one segment, at arc
-length ``s`` along the axis. Every node is assigned the arc length of its
-closest point on the axis; the nodes whose arc length exceeds that of the
-station are outboard of it, and the applied nodal loads (``fx, fy, fz, mx,
-my, mz``) and, when present, the support reactions (``rfx ... rmz``) of all
-outboard nodes are summed about the station point :math:`\mathbf{x}_s`:
+length ``s`` along the axis. The structure is cut at the station by the
+plane through the station point that is perpendicular to the span
+direction :math:`\hat{\eta}` (see `Cut planes`_ below); the nodes beyond
+that plane are outboard of the station, and the applied nodal loads
+(``fx, fy, fz, mx, my, mz``) and, when present, the support reactions
+(``rfx ... rmz``) of all outboard nodes are summed about the station point
+:math:`\mathbf{x}_s`:
 
 .. math::
 
@@ -45,6 +47,27 @@ cantilever along ``+x`` with an upward tip load ``P`` in ``+z`` gives
 ``V = -P`` and ``M = +P (L - s)``, i.e. an upward load gives a negative shear
 force and a positive (hogging) bending moment. Choose ``verticalDir`` to
 point along the main load to get positive shear.
+
+Cut planes
+^^^^^^^^^^
+Every cut is a plane of constant span coordinate, like a streamwise rib: a
+node is outboard of a station when its coordinate along the span direction
+exceeds that of the station point. The span direction is a single global
+direction for the whole axis, ``spanDir``, which the f5 front ends take
+from the axis deduction (or from the user) and :func:`computeVMT` deduces
+from the axis vertices when it is not given. On a swept axis the cut is
+therefore not perpendicular to the axis, and the free body differs from
+that of a normal-to-axis section by the wedge of structure between the two
+planes. This mainly shows in the torque and at concentrated loads, which
+enter the free body a little further inboard than with a perpendicular cut.
+Both section conventions are used for swept wings; this one is chosen
+because it is well defined at the root and at kinks: the supports of a
+swept root lie on the root plane and are never counted as outboard, and
+the two rows at a kink see the same set of nodes. Parts of the structure
+that turn away from the span direction, such as a winglet or a strut, have
+nearly the same span coordinate along their length and therefore get the
+same free body at every station; give such parts their own axis and span
+direction.
 
 Kinks
 ^^^^^
@@ -77,11 +100,14 @@ Notes
   meaningful after the problem has been solved.
 * Reactions (``writeReactions``) are genuine external forces acting on the
   structure, so summing loads and reactions over the whole model gives zero.
-  Nodes that project onto the root vertex are excluded from the root
-  station, which therefore reports the total applied load rather than zero.
-  Supports that project outboard of the root (behind a swept root, say)
-  are summed at the root and cancel part of the applied load; start the
-  axis inboard of them or pass ``includeReactions=False``.
+  Nodes on the root plane are not outboard of the root station, so a
+  cantilever whose supports lie on that plane reports the total applied
+  load at the root. Supports outboard of the root plane are summed like any
+  other external force: a strut or a mid-span support shows as a jump in
+  the shear force, and an axis that starts inboard of the supports, inside
+  a clamped carry-through say, reports the internal loads of the clamped
+  region, which tend towards zero at its inboard end. The axis vertices are
+  drawn in the plots, so it is visible where the root station lies.
 * A station that coincides with a ring of nodes treats that ring as inboard
   (the reported value is the outboard limit). Use ``stationMode="midpoint"``
   or explicit ``stations`` if the inboard limit is wanted.
@@ -166,18 +192,21 @@ class VMTResult:
         in-plane bending moment ``Mom . verticalAxis``.
     force, moment : numpy.ndarray
         Resultant force and moment (about the station point) of all nodes
-        projecting outboard of the station in global coordinates, ``(N, 3)``.
+        outboard of the station in global coordinates, ``(N, 3)``.
     stationPoints, tangent, bendingAxis, verticalAxis : numpy.ndarray
         Station point and local unit frame of every row, each ``(N, 3)``.
-    nodeS : numpy.ndarray
-        Arc-length coordinate of the closest axis point of every node passed
-        to the kernel.
+    nodeSpan : numpy.ndarray
+        Span coordinate of every node passed to the kernel, measured along
+        ``spanDir`` from the root vertex.
     axisPoints : numpy.ndarray
         Beam axis vertices after removing zero-length segments.
     axisLength : float
         Total arc length of the beam axis.
     verticalDir : numpy.ndarray
         The unit vertical direction the result was computed with.
+    spanDir : numpy.ndarray
+        The unit span direction the cut planes are perpendicular to, pointing
+        from root to tip.
     includeReactions : bool or None
         Whether reactions were part of the summed loads (``None`` when the
         kernel was called directly with user arrays).
@@ -199,10 +228,11 @@ class VMTResult:
     tangent: np.ndarray
     bendingAxis: np.ndarray
     verticalAxis: np.ndarray
-    nodeS: np.ndarray
+    nodeSpan: np.ndarray
     axisPoints: np.ndarray
     axisLength: float
     verticalDir: np.ndarray
+    spanDir: np.ndarray
     includeReactions: object = None
     elemMask: object = None
     lengthScale: float = 1.0
@@ -342,19 +372,26 @@ def _prepareAxis(axisPts):
     return starts, d, segLen, tangents, sAxis, cleanPts
 
 
-def _projectToPolyline(X, starts, d, segLen, sAxis):
-    """Return the arc-length coordinate of the closest axis point per node."""
-    bestD2 = np.full(X.shape[0], np.inf)
-    bestS = np.zeros(X.shape[0])
-    for j in range(len(segLen)):
-        w = X - starts[j]
-        tpar = np.clip((w @ d[j]) / (segLen[j] * segLen[j]), 0.0, 1.0)
-        diff = w - tpar[:, None] * d[j]
-        d2 = np.einsum("ij,ij->i", diff, diff)
-        update = d2 < bestD2
-        bestD2 = np.where(update, d2, bestD2)
-        bestS = np.where(update, sAxis[j] + tpar * segLen[j], bestS)
-    return bestS
+def _cutDirection(axisPts, verticalDir, spanDir):
+    """
+    Return the unit span direction the cut planes are perpendicular to.
+
+    ``None`` takes the global axis along which the axis vertices have the
+    largest extent, ignoring the vertical direction. Either way the sense
+    is chosen so that the axis runs from root to tip along it.
+    """
+    if spanDir is None:
+        spanHat = _deduceSpanDir(axisPts, verticalDir)
+    else:
+        spanHat = _checkDirection("spanDir", spanDir)
+        spanHat = spanHat / np.linalg.norm(spanHat)
+    along = float((axisPts[-1] - axisPts[0]) @ spanHat)
+    if abs(along) <= 1e-12 * float(np.abs(axisPts).max()):
+        raise ValueError(
+            f"the beam axis has no extent along spanDir {spanHat.tolist()}; give "
+            "a span direction that runs from the root to the tip of the axis"
+        )
+    return -spanHat if along < 0.0 else spanHat
 
 
 def _makeStations(axisLength, numStations, stations, stationMode):
@@ -610,9 +647,14 @@ def computeVMT(
     nodeMask=None,
     stationMode="endpoint",
     stationTol=1e-6,
+    spanDir=None,
 ):
     """
     Compute the resultant loads along a piecewise-linear beam axis.
+
+    The free body of a station is every node whose span coordinate exceeds
+    that of the station point, see the module documentation for the cut
+    convention and its consequences on swept axes.
 
     Parameters
     ----------
@@ -639,10 +681,16 @@ def computeVMT(
         ``"endpoint"`` spaces stations uniformly including the root and tip;
         ``"midpoint"`` places them at the centres of ``numStations`` equal bins.
     stationTol : float
-        A node is outboard of a station when its arc length exceeds the
+        A node is outboard of a station when its span coordinate exceeds the
         station's by more than ``stationTol * scale``, with
         ``scale = max(axisLength, max|X|)``. Absorbs the ``float32`` round-off
         of coordinates stored in f5 files.
+    spanDir : array_like, optional
+        Span direction the cut planes are perpendicular to. ``None``
+        (default) takes the global axis along which the axis vertices have
+        the largest extent, ignoring the vertical direction; the f5 front
+        ends pass the direction the axis was deduced with. The sense is
+        always taken from root to tip of the axis.
 
     Returns
     -------
@@ -655,27 +703,31 @@ def computeVMT(
     ------
     ValueError
         On inconsistent shapes, a degenerate axis, a vertical direction
-        parallel to an axis segment, or non-finite input.
+        parallel to an axis segment, a span direction along which the axis
+        has no extent, or non-finite input.
     """
     X, F, M = _checkNodalArrays(X, F, M, nodeMask)
     verticalDir = _checkDirection("verticalDir", verticalDir)
     starts, d, segLen, tangents, sAxis, cleanPts = _prepareAxis(axisPts)
     axisLength = float(sAxis[-1])
     numSeg = len(segLen)
+    # The frames first, so that a vertical direction along the axis is
+    # reported as such rather than as a missing span extent
+    frames = [_localFrame(verticalDir, t, j) for j, t in enumerate(tangents)]
+    spanHat = _cutDirection(cleanPts, verticalDir, spanDir)
 
-    nodeS = _projectToPolyline(X, starts, d, segLen, sAxis)
-    if X.shape[0] > 1 and np.ptp(nodeS) < 1e-6 * axisLength:
+    nodeSpan = (X - cleanPts[0]) @ spanHat
+    if X.shape[0] > 1 and np.ptp(nodeSpan) < 1e-6 * axisLength:
         warnings.warn(
-            "all nodes project to the same point of the beam axis; check that the "
-            "axis runs along the structure",
+            "all nodes have the same coordinate along the span direction "
+            f"{spanHat.tolist()}; check that the axis runs along the structure",
             stacklevel=2,
         )
     stationS = _makeStations(axisLength, numStations, stations, stationMode)
     tol = stationTol * max(axisLength, float(np.abs(X).max()))
 
     rows = []
-    for j, (start, t) in enumerate(zip(starts, tangents, strict=True)):
-        v, b = _localFrame(verticalDir, t, j)
+    for j, (start, t, (v, b)) in enumerate(zip(starts, tangents, frames, strict=True)):
         globalToLocal = np.array([t, b, v])
         s0, s1 = sAxis[j], sAxis[j + 1]
         # Stations inside the segment. The segment ends are evaluated as well:
@@ -688,8 +740,8 @@ def computeVMT(
             segmentS.append(s1)
         for s in segmentS:
             xs = start + (s - s0) * t
-            # Free body of every node projecting outboard of the station
-            outboard = nodeS > s + tol
+            # Free body of every node beyond the cut plane through the station
+            outboard = nodeSpan > float((xs - cleanPts[0]) @ spanHat) + tol
             Fk = F[outboard].sum(axis=0)
             Mk = M[outboard].sum(axis=0)
             Mk += np.cross(X[outboard] - xs, F[outboard]).sum(axis=0)
@@ -709,10 +761,11 @@ def computeVMT(
         tangent=columns[7],
         bendingAxis=columns[8],
         verticalAxis=columns[9],
-        nodeS=nodeS,
+        nodeSpan=nodeSpan,
         axisPoints=cleanPts,
         axisLength=axisLength,
         verticalDir=verticalDir / np.linalg.norm(verticalDir),
+        spanDir=spanHat,
     )
 
 
@@ -773,7 +826,11 @@ def computeVMTFromF5(
     includeReactions : bool or None
         Whether to add support reactions: ``True`` requires them, ``False``
         ignores them and ``None`` (default) adds them when present.
-    spanDir, chordFraction, chordDir
+    spanDir : array_like, optional
+        Span direction the cut planes are perpendicular to, see
+        :func:`computeVMT`. When the axis is deduced it also orients the
+        deduction, and the deduced direction is used for the cuts.
+    chordFraction, chordDir
         Passed to :func:`deduceVMTAxis` when ``axisPts`` is ``None``.
     **kwargs
         Passed to :func:`computeVMT` (``stations``, ``stationMode``,
@@ -787,7 +844,7 @@ def computeVMTFromF5(
         source, components, includeReactions
     )
     if axisPts is None:
-        axisPts, stations, _ = _deduceAxisForCase(
+        axisPts, stations, spanDir = _deduceAxisForCase(
             X,
             nodeMask,
             reactionMask,
@@ -807,6 +864,7 @@ def computeVMTFromF5(
         verticalDir=verticalDir,
         numStations=numStations,
         nodeMask=nodeMask,
+        spanDir=spanDir,
         **kwargs,
     )
     return replace(result, includeReactions=reactionMask is not None, elemMask=elemMask)
@@ -881,7 +939,7 @@ def computeVMTCases(
             sources[0], components, includeReactions
         )
         sources[0] = data
-        axisPts, stations, _ = _deduceAxisForCase(
+        axisPts, stations, spanDir = _deduceAxisForCase(
             X,
             nodeMask,
             reactionMask,
@@ -901,6 +959,7 @@ def computeVMTCases(
             numStations=numStations,
             components=components,
             includeReactions=includeReactions,
+            spanDir=spanDir,
             **kwargs,
         )
         for name, source in zip(names, sources, strict=True)
@@ -915,7 +974,7 @@ def scaleVMTResult(result, forceScale=1.0, lengthScale=1.0):
     Return a copy of ``result`` with all forces and lengths multiplied by constants.
 
     This is a plain unit conversion of the numbers: forces are multiplied by
-    ``forceScale``, lengths (``s``, ``nodeS``, ``stationPoints``,
+    ``forceScale``, lengths (``s``, ``nodeSpan``, ``stationPoints``,
     ``axisPoints``, ``axisLength``) by ``lengthScale`` and moments by their
     product. For example a model in N and m is converted to kN and mm with
     ``forceScale=1e-3`` and ``lengthScale=1e3``. The accumulated length
@@ -953,7 +1012,7 @@ def scaleVMTResult(result, forceScale=1.0, lengthScale=1.0):
         force=result.force * forceScale,
         moment=result.moment * momentScale,
         stationPoints=result.stationPoints * lengthScale,
-        nodeS=result.nodeS * lengthScale,
+        nodeSpan=result.nodeSpan * lengthScale,
         axisPoints=result.axisPoints * lengthScale,
         axisLength=result.axisLength * lengthScale,
         lengthScale=result.lengthScale * lengthScale,
