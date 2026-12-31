@@ -251,6 +251,27 @@ def _elementNodeCounts(data):
     return data.ptr[1:] - data.ptr[:-1]
 
 
+def _elementEdgeLength(data, elemMask=None):
+    """
+    Return the median length of the first edge of the selected elements.
+
+    Elements with fewer than two nodes are skipped. Returns ``None`` when no
+    element has an edge, so that callers fall back to a nodal estimate.
+    """
+    counts = _elementNodeCounts(data)
+    elems = np.flatnonzero(counts >= 2)
+    if elemMask is not None:
+        elems = elems[np.asarray(elemMask, dtype=bool)[elems]]
+    if elems.size == 0:
+        return None
+    X = _nodalCoordinates(data)
+    first = data.conn[data.ptr[elems]]
+    second = data.conn[data.ptr[elems] + 1]
+    lengths = np.linalg.norm(X[second] - X[first], axis=1)
+    lengths = lengths[lengths > 0.0]
+    return float(np.median(lengths)) if lengths.size else None
+
+
 def _loadCarryingSlotCounts(data):
     """
     Return, per element, the number of leading connectivity slots that hold

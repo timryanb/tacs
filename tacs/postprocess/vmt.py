@@ -11,11 +11,13 @@ Method
 ------
 The beam axis is a polyline of ``npts`` vertices from root to tip, so it has
 ``npts - 1`` straight segments. A station is a point on one segment, at arc
-length ``s`` along the axis. Every node is assigned the arc length of its
-closest point on the axis; the nodes whose arc length exceeds that of the
-station are outboard of it, and the applied nodal loads (``fx, fy, fz, mx,
-my, mz``) and, when present, the support reactions (``rfx ... rmz``) of all
-outboard nodes are summed about the station point :math:`\mathbf{x}_s`:
+length ``s`` along the axis. The structure is cut at the station by the
+plane through the station point that is perpendicular to the span
+direction :math:`\hat{\eta}` (see `Cut planes`_ below); the nodes beyond
+that plane are outboard of the station, and the applied nodal loads
+(``fx, fy, fz, mx, my, mz``) and, when present, the support reactions
+(``rfx ... rmz``) of all outboard nodes are summed about the station point
+:math:`\mathbf{x}_s`:
 
 .. math::
 
@@ -46,6 +48,27 @@ cantilever along ``+x`` with an upward tip load ``P`` in ``+z`` gives
 force and a positive (hogging) bending moment. Choose ``verticalDir`` to
 point along the main load to get positive shear.
 
+Cut planes
+^^^^^^^^^^
+Every cut is a plane of constant span coordinate, like a streamwise rib: a
+node is outboard of a station when its coordinate along the span direction
+exceeds that of the station point. The span direction is a single global
+direction for the whole axis, ``spanDir``, which the f5 front ends take
+from the axis deduction (or from the user) and :func:`computeVMT` deduces
+from the axis vertices when it is not given. On a swept axis the cut is
+therefore not perpendicular to the axis, and the free body differs from
+that of a normal-to-axis section by the wedge of structure between the two
+planes. This mainly shows in the torque and at concentrated loads, which
+enter the free body a little further inboard than with a perpendicular cut.
+Both section conventions are used for swept wings; this one is chosen
+because it is well defined at the root and at kinks: the supports of a
+swept root lie on the root plane and are never counted as outboard, and
+the two rows at a kink see the same set of nodes. Parts of the structure
+that turn away from the span direction, such as a winglet or a strut, have
+nearly the same span coordinate along their length and therefore get the
+same free body at every station; give such parts their own axis and span
+direction.
+
 Kinks
 ^^^^^
 Where the axis changes direction, the local frame changes with it. Every
@@ -63,11 +86,15 @@ When no axis is given, :func:`computeVMTFromF5` and :func:`computeVMTCases`
 deduce one from the nodal coordinates with :func:`deduceVMTAxis`. The span
 direction is taken as the global axis with the largest extent of the nodes,
 ignoring the vertical direction, and the root is the end at which the
-support reactions act; both can be overridden with ``spanDir``. The axis
-passes through a fixed fraction of the local chord, measured from the
-leading edge, at mid-depth of the section. The leading edge is the end of
-the chord with the smaller global ``x`` coordinate unless ``chordDir`` says
-otherwise.
+support reactions act; both can be overridden with ``spanDir``. The
+leading and trailing edges of the planform are fitted as piecewise-linear
+functions of the span, and the axis has a vertex at the root, at the tip
+and wherever either edge kinks by more than ``angleTol`` degrees, at a
+fixed fraction of the local chord measured from the leading edge and at
+mid-depth of the section. The axis therefore does not depend on the number
+of stations. The leading edge is the end of the chord with the smaller
+global ``x`` coordinate unless ``chordDir`` says otherwise. Pass an explicit
+axis when the planform is not what the deduction expects.
 
 Notes
 -----
@@ -77,11 +104,14 @@ Notes
   meaningful after the problem has been solved.
 * Reactions (``writeReactions``) are genuine external forces acting on the
   structure, so summing loads and reactions over the whole model gives zero.
-  Nodes that project onto the root vertex are excluded from the root
-  station, which therefore reports the total applied load rather than zero.
-  Supports that project outboard of the root (behind a swept root, say)
-  are summed at the root and cancel part of the applied load; start the
-  axis inboard of them or pass ``includeReactions=False``.
+  Nodes on the root plane are not outboard of the root station, so a
+  cantilever whose supports lie on that plane reports the total applied
+  load at the root. Supports outboard of the root plane are summed like any
+  other external force: a strut or a mid-span support shows as a jump in
+  the shear force, and an axis that starts inboard of the supports, inside
+  a clamped carry-through say, reports the internal loads of the clamped
+  region, which tend towards zero at its inboard end. The axis vertices are
+  drawn in the plots, so it is visible where the root station lies.
 * A station that coincides with a ring of nodes treats that ring as inboard
   (the reported value is the outboard limit). Use ``stationMode="midpoint"``
   or explicit ``stations`` if the inboard limit is wanted.
@@ -135,7 +165,13 @@ from dataclasses import dataclass, fields, replace
 
 import numpy as np
 
-from .f5 import _nodalCoordinates, _nodalLoads, loadF5, selectComponents
+from .f5 import (
+    _elementEdgeLength,
+    _nodalCoordinates,
+    _nodalLoads,
+    loadF5,
+    selectComponents,
+)
 
 _DIAGRAM_KEYS = ("V", "M", "T")
 
@@ -166,18 +202,21 @@ class VMTResult:
         in-plane bending moment ``Mom . verticalAxis``.
     force, moment : numpy.ndarray
         Resultant force and moment (about the station point) of all nodes
-        projecting outboard of the station in global coordinates, ``(N, 3)``.
+        outboard of the station in global coordinates, ``(N, 3)``.
     stationPoints, tangent, bendingAxis, verticalAxis : numpy.ndarray
         Station point and local unit frame of every row, each ``(N, 3)``.
-    nodeS : numpy.ndarray
-        Arc-length coordinate of the closest axis point of every node passed
-        to the kernel.
+    nodeSpan : numpy.ndarray
+        Span coordinate of every node passed to the kernel, measured along
+        ``spanDir`` from the root vertex.
     axisPoints : numpy.ndarray
         Beam axis vertices after removing zero-length segments.
     axisLength : float
         Total arc length of the beam axis.
     verticalDir : numpy.ndarray
         The unit vertical direction the result was computed with.
+    spanDir : numpy.ndarray
+        The unit span direction the cut planes are perpendicular to, pointing
+        from root to tip.
     includeReactions : bool or None
         Whether reactions were part of the summed loads (``None`` when the
         kernel was called directly with user arrays).
@@ -199,10 +238,11 @@ class VMTResult:
     tangent: np.ndarray
     bendingAxis: np.ndarray
     verticalAxis: np.ndarray
-    nodeS: np.ndarray
+    nodeSpan: np.ndarray
     axisPoints: np.ndarray
     axisLength: float
     verticalDir: np.ndarray
+    spanDir: np.ndarray
     includeReactions: object = None
     elemMask: object = None
     lengthScale: float = 1.0
@@ -342,19 +382,26 @@ def _prepareAxis(axisPts):
     return starts, d, segLen, tangents, sAxis, cleanPts
 
 
-def _projectToPolyline(X, starts, d, segLen, sAxis):
-    """Return the arc-length coordinate of the closest axis point per node."""
-    bestD2 = np.full(X.shape[0], np.inf)
-    bestS = np.zeros(X.shape[0])
-    for j in range(len(segLen)):
-        w = X - starts[j]
-        tpar = np.clip((w @ d[j]) / (segLen[j] * segLen[j]), 0.0, 1.0)
-        diff = w - tpar[:, None] * d[j]
-        d2 = np.einsum("ij,ij->i", diff, diff)
-        update = d2 < bestD2
-        bestD2 = np.where(update, d2, bestD2)
-        bestS = np.where(update, sAxis[j] + tpar * segLen[j], bestS)
-    return bestS
+def _cutDirection(axisPts, verticalDir, spanDir):
+    """
+    Return the unit span direction the cut planes are perpendicular to.
+
+    ``None`` takes the global axis along which the axis vertices have the
+    largest extent, ignoring the vertical direction. Either way the sense
+    is chosen so that the axis runs from root to tip along it.
+    """
+    if spanDir is None:
+        spanHat = _deduceSpanDir(axisPts, verticalDir)
+    else:
+        spanHat = _checkDirection("spanDir", spanDir)
+        spanHat = spanHat / np.linalg.norm(spanHat)
+    along = float((axisPts[-1] - axisPts[0]) @ spanHat)
+    if abs(along) <= 1e-12 * float(np.abs(axisPts).max()):
+        raise ValueError(
+            f"the beam axis has no extent along spanDir {spanHat.tolist()}; give "
+            "a span direction that runs from the root to the tip of the axis"
+        )
+    return -spanHat if along < 0.0 else spanHat
 
 
 def _makeStations(axisLength, numStations, stations, stationMode):
@@ -430,19 +477,168 @@ def _orientChord(chordHat, chordDir=None):
     return chordHat
 
 
+_MIN_SAMPLES_PER_SEGMENT = 3
+
+
+def _nodeSpacing(X):
+    """Typical node spacing: the 90th percentile nearest-neighbour distance."""
+    if X.shape[0] < 2:
+        return 0.0
+    from scipy.spatial import cKDTree
+
+    dist = cKDTree(X).query(X, k=2)[0][:, 1]
+    return float(np.percentile(dist, 90))
+
+
+def _edgeSamples(eta, chi, halfWidth, numSamples, sign):
+    """
+    Sample one planform edge as the extreme node of spanwise windows.
+
+    Returns the span and chord coordinates of the nodes that are furthest
+    along ``sign * chi`` in windows of ``2 * halfWidth`` around
+    ``numSamples`` uniformly spaced span positions, sorted along the span.
+    The same node can be the extreme of several windows; it is kept once.
+    """
+    centres = np.linspace(eta.min(), eta.max(), numSamples)
+    picked = set()
+    for c in centres:
+        idx = np.flatnonzero(np.abs(eta - c) <= halfWidth)
+        if idx.size == 0:
+            continue
+        extent = sign * chi[idx]
+        tol = 1e-9 * (1.0 + abs(extent.max()))
+        candidates = idx[extent >= extent.max() - tol]
+        picked.add(int(candidates[np.argmin(np.abs(eta[candidates] - c))]))
+    idx = np.array(sorted(picked, key=lambda k: (eta[k], chi[k])), dtype=np.intp)
+    return eta[idx], chi[idx]
+
+
+def _fitLine(E, C):
+    """Least-squares line ``C = a + b E``; returns ``(a, b, sse)``."""
+    A = np.column_stack([np.ones_like(E), E])
+    sol, res, rank, _ = np.linalg.lstsq(A, C, rcond=None)
+    if rank < 2:
+        # Fewer than two distinct span positions: a horizontal line
+        return float(np.mean(C)), 0.0, float(np.sum((C - np.mean(C)) ** 2))
+    return float(sol[0]), float(sol[1]), float(res[0]) if res.size else 0.0
+
+
+def _lineAngle(E, C, breaks, j):
+    """Angle in degrees between the lines fitted on either side of break j."""
+    b1 = _fitLine(E[breaks[j - 1] : breaks[j]], C[breaks[j - 1] : breaks[j]])[1]
+    b2 = _fitLine(E[breaks[j] : breaks[j + 1]], C[breaks[j] : breaks[j + 1]])[1]
+    return abs(np.degrees(np.arctan(b1) - np.arctan(b2)))
+
+
+def _splitEdge(E, C, angleTol):
+    """
+    Break an edge sampled at ``(E, C)`` into straight pieces.
+
+    Returns the break indices ``[0, ..., n]``: segment ``j`` holds the
+    samples ``E[breaks[j]:breaks[j+1]]``. Top-down splitting at the sample
+    furthest from the fitted line, kept only when the two halves differ by
+    more than ``angleTol`` degrees; then each break is moved to the position
+    of least total squared error, and breaks whose kink falls below the
+    tolerance are removed one at a time, smallest first.
+    """
+    n = len(E)
+    minPts = _MIN_SAMPLES_PER_SEGMENT
+
+    def split(i0, i1, breaks):
+        if i1 - i0 < 2 * minPts:
+            return
+        a, b, _ = _fitLine(E[i0:i1], C[i0:i1])
+        dev = np.abs(C[i0:i1] - a - b * E[i0:i1])
+        dev[:minPts] = -1.0
+        dev[i1 - i0 - minPts + 1 :] = -1.0
+        k = i0 + int(np.argmax(dev))
+        if dev[k - i0] < 0.0:
+            return
+        b1 = _fitLine(E[i0:k], C[i0:k])[1]
+        b2 = _fitLine(E[k:i1], C[k:i1])[1]
+        if abs(np.degrees(np.arctan(b1) - np.arctan(b2))) > angleTol:
+            split(i0, k, breaks)
+            breaks.append(k)
+            split(k, i1, breaks)
+
+    breaks = [0, n]
+    split(0, n, breaks)
+    breaks = sorted(set(breaks))
+
+    # Refine every interior break to the position of least squared error
+    for _ in range(10):
+        moved = False
+        for j in range(1, len(breaks) - 1):
+            lo, hi = breaks[j - 1] + minPts, breaks[j + 1] - minPts
+            if hi < lo:
+                continue
+            cost = [
+                _fitLine(E[breaks[j - 1] : k], C[breaks[j - 1] : k])[2]
+                + _fitLine(E[k : breaks[j + 1]], C[k : breaks[j + 1]])[2]
+                for k in range(lo, hi + 1)
+            ]
+            k = lo + int(np.argmin(cost))
+            if k != breaks[j]:
+                breaks[j] = k
+                moved = True
+        if not moved:
+            break
+
+    # Merge the smallest kink below the tolerance, positions frozen
+    while len(breaks) > 2:
+        angles = [_lineAngle(E, C, breaks, j) for j in range(1, len(breaks) - 1)]
+        if min(angles) >= angleTol:
+            break
+        del breaks[1 + int(np.argmin(angles))]
+    return breaks
+
+
+def _evaluateEdge(E, C, breaks, etaQuery):
+    """
+    Evaluate the piecewise-linear edge fit and locate its kinks.
+
+    Returns the chord coordinate of the edge at ``etaQuery`` and the span
+    positions of the interior kinks. Adjacent lines meet at their
+    intersection when it falls between the fitted samples, else at the
+    break sample; the end segments are extrapolated over ``etaQuery``.
+    """
+    lines = [
+        _fitLine(E[i0:i1], C[i0:i1])[:2]
+        for i0, i1 in zip(breaks[:-1], breaks[1:], strict=True)
+    ]
+    etaV = E[np.minimum(breaks, len(E) - 1)].astype(np.float64)
+    chiV = np.empty(len(breaks))
+    for j in range(1, len(breaks) - 1):
+        (a1, b1), (a2, b2) = lines[j - 1], lines[j]
+        if abs(b1 - b2) > 1e-12:
+            crossing = (a2 - a1) / (b1 - b2)
+            if E[breaks[j - 1]] < crossing < E[breaks[j + 1] - 1]:
+                etaV[j] = crossing
+        chiV[j] = 0.5 * ((a1 + b1 * etaV[j]) + (a2 + b2 * etaV[j]))
+    lo, hi = float(np.min(etaQuery)), float(np.max(etaQuery))
+    etaV[0], chiV[0] = lo, lines[0][0] + lines[0][1] * lo
+    etaV[-1], chiV[-1] = hi, lines[-1][0] + lines[-1][1] * hi
+    return np.interp(etaQuery, etaV, chiV), etaV[1:-1]
+
+
 def deduceVMTAxis(
     X,
     verticalDir=(0.0, 0.0, -1.0),
     spanDir=None,
     chordFraction=0.5,
     chordDir=None,
-    numStations=20,
-    stationMode="endpoint",
     nodeMask=None,
     rootMask=None,
+    angleTol=3.0,
+    numSamples=100,
+    nodeSpacing=None,
 ):
     r"""
-    Deduce a beam axis from the nodal coordinates of a wing-like structure.
+    Deduce a piecewise-linear beam axis from the nodes of a wing-like structure.
+
+    The axis follows a fixed fraction of the local chord and has a vertex
+    wherever the planform kinks, so its shape does not depend on the number
+    of stations the loads are later evaluated at.
 
     The chord direction is :math:`\hat{c} = \hat{v} \times \hat{\eta}` with
     :math:`\hat{v}` the vertical direction and :math:`\hat{\eta}` the span
@@ -451,17 +647,21 @@ def deduceVMTAxis(
     no ``x`` component. The leading edge is hence the end of the chord with
     the smaller ``x`` coordinate, the aircraft convention; a model whose span
     runs along ``x`` needs ``chordDir`` when its flow does not run along
-    ``+y``. Stations are spread between the inboard-most and
-    outboard-most node along the span following ``numStations`` and
-    ``stationMode``. At every station the nodes within half a station spacing
-    along the span form the local section, and the axis vertex is placed at
-    the station's span coordinate, at ``chordFraction`` of the section's
-    chordwise extent measured from the leading edge, and at the mid-point of
-    the section's extent along the vertical direction. A station bin without
-    any node is widened until it contains one, so coarse meshes work at the
-    cost of a local averaging of the taper. The axis always extends to the
-    root and tip of the structure, so in ``"midpoint"`` mode (or with a
-    single station) extra vertices are added at both ends.
+    ``+y``.
+
+    The leading and trailing edges are sampled as the extreme nodes of
+    ``numSamples`` spanwise windows, each at least one node spacing wide to
+    either side of its centre so that an edge node is always found. Each
+    edge is then fitted by a piecewise-linear function of the span: the
+    samples are split where the fitted lines on either side differ by more
+    than ``angleTol`` degrees, the breaks are moved to the position of least
+    squared error, and kinks below the tolerance are merged again. The axis
+    vertices sit at the root, the tip and the union of the kinks of both
+    edges (kinks of the two edges closer than one window or 2.5 % of the
+    span are merged, as at a side of body), at ``chordFraction`` of the
+    chord between the fitted edges and at the mid-depth of the nodes around
+    that span position. A gently curved edge becomes a few straight pieces;
+    a straight tapered wing gives a two-point axis.
 
     Parameters
     ----------
@@ -483,25 +683,27 @@ def deduceVMTAxis(
     chordDir : array_like, optional
         Aft direction, from the leading to the trailing edge, used only to
         choose the sense of the chord. Default: see above.
-    numStations : int
-        Number of stations, default 20.
-    stationMode : {"endpoint", "midpoint"}
-        Station placement rule, see :func:`computeVMT`.
     nodeMask : array_like of bool, optional
         Only nodes where the mask is True define the axis.
     rootMask : array_like of bool, optional
         Nodes at the root of the structure, typically those carrying support
         reactions. Used to orient a deduced ``spanDir``; ignored when
         ``spanDir`` is given.
+    angleTol : float
+        Smallest change of edge direction, in degrees, that counts as a
+        kink. Default 3. A planform break of a few degrees needs a tolerance
+        below its angle; a larger tolerance straightens a gently curved edge.
+    numSamples : int
+        Number of spanwise windows the edges are sampled in, default 100.
+    nodeSpacing : float, optional
+        Typical distance between neighbouring nodes, used to size the
+        sampling windows. Estimated from the nodes when omitted;
+        :func:`computeVMTFromF5` passes the median element edge length.
 
     Returns
     -------
     axisPts : numpy.ndarray
-        Axis vertices from root to tip, shape ``(npts, 3)``.
-    stations : numpy.ndarray
-        Arc length along ``axisPts`` of the station vertices, shape
-        ``(numStations,)``. Pass both to :func:`computeVMT` to evaluate the
-        loads exactly at the deduced vertices.
+        Axis vertices from root to tip, shape ``(npts, 3)``, ``npts >= 2``.
     spanDir : numpy.ndarray
         Unit span direction that was used.
 
@@ -520,6 +722,12 @@ def deduceVMTAxis(
         ) from exc
     if not np.isfinite(chordFraction):
         raise ValueError(f"chordFraction must be finite, got {chordFraction!r}")
+    angleTol = _checkScale("angleTol", angleTol)
+    numSamples = int(numSamples)
+    if numSamples < 2:
+        raise ValueError("numSamples must be at least 2")
+    if nodeSpacing is not None:
+        nodeSpacing = _checkScale("nodeSpacing", nodeSpacing)
 
     vertHat = _checkDirection("verticalDir", verticalDir)
     if spanDir is None:
@@ -564,36 +772,49 @@ def deduceVMTAxis(
             "all nodes have the same coordinate along spanDir; the structure has "
             "no span to deduce a beam axis from"
         )
+    if nodeSpacing is None:
+        nodeSpacing = _nodeSpacing(X)
+    halfWidth = max(0.5 * spanLength / numSamples, nodeSpacing)
 
-    etaStations = etaMin + _makeStations(spanLength, numStations, None, stationMode)
-    halfWidth = 0.5 * (
-        float(np.diff(etaStations).min()) if etaStations.size > 1 else spanLength
-    )
-    # The axis always runs from the root to the tip of the structure
-    tol = 1e-9 * spanLength
-    etaVerts = list(etaStations)
-    first = 0
-    if etaStations[0] - etaMin > tol:
-        etaVerts.insert(0, etaMin)
-        first = 1
-    if etaMax - etaStations[-1] > tol:
-        etaVerts.append(etaMax)
-    stationIdx = first + np.arange(etaStations.size)
+    # Fit both edges and collect their kinks
+    ends = np.array([etaMin, etaMax])
+    fits = {}
+    kinks = []
+    for name, sign in (("leading", -1.0), ("trailing", 1.0)):
+        E, C = _edgeSamples(eta, chi, halfWidth, numSamples, sign)
+        breaks = _splitEdge(E, C, angleTol)
+        fits[name] = (E, C, breaks)
+        kinks.extend(_evaluateEdge(E, C, breaks, ends)[1].tolist())
 
-    axisPts = np.empty((len(etaVerts), 3))
-    for i, e in enumerate(etaVerts):
+    # Vertices: root, the kinks of both edges (merged when closer than one
+    # window or 2.5 % of the span, as at a side of body), tip
+    mergeTol = max(2.0 * halfWidth, 0.025 * spanLength)
+    groups = []
+    for e in sorted(kinks):
+        if groups and e - groups[-1][-1] <= mergeTol:
+            groups[-1].append(e)
+        else:
+            groups.append([e])
+    etaV = np.array([etaMin] + [float(np.mean(g)) for g in groups] + [etaMax])
+    leading = _evaluateEdge(*fits["leading"], etaV)[0]
+    trailing = _evaluateEdge(*fits["trailing"], etaV)[0]
+    chiV = leading + chordFraction * (trailing - leading)
+
+    # Depth: mid-depth of the nodes in the span window around each vertex,
+    # widened on coarse meshes until it holds a node
+    zetaV = np.empty(etaV.size)
+    for j, e in enumerate(etaV):
         width = halfWidth
-        inBin = np.abs(eta - e) <= width
-        while not inBin.any():
+        inside = np.abs(eta - e) <= width
+        while not inside.any():
             width *= 2.0
-            inBin = np.abs(eta - e) <= width
-        chiMin, chiMax = chi[inBin].min(), chi[inBin].max()
-        c = chiMin + chordFraction * (chiMax - chiMin)
-        z = 0.5 * (zeta[inBin].min() + zeta[inBin].max())
-        axisPts[i] = e * spanHat + c * chordHat + z * depthHat
+            inside = np.abs(eta - e) <= width
+        zetaV[j] = 0.5 * (zeta[inside].min() + zeta[inside].max())
 
-    sAxis = _prepareAxis(axisPts)[4]
-    return axisPts, sAxis[stationIdx], spanHat
+    axisPts = (
+        etaV[:, None] * spanHat + chiV[:, None] * chordHat + zetaV[:, None] * depthHat
+    )
+    return axisPts, spanHat
 
 
 # ---------------------------------------------------------------------------
@@ -610,9 +831,14 @@ def computeVMT(
     nodeMask=None,
     stationMode="endpoint",
     stationTol=1e-6,
+    spanDir=None,
 ):
     """
     Compute the resultant loads along a piecewise-linear beam axis.
+
+    The free body of a station is every node whose span coordinate exceeds
+    that of the station point, see the module documentation for the cut
+    convention and its consequences on swept axes.
 
     Parameters
     ----------
@@ -639,10 +865,16 @@ def computeVMT(
         ``"endpoint"`` spaces stations uniformly including the root and tip;
         ``"midpoint"`` places them at the centres of ``numStations`` equal bins.
     stationTol : float
-        A node is outboard of a station when its arc length exceeds the
+        A node is outboard of a station when its span coordinate exceeds the
         station's by more than ``stationTol * scale``, with
         ``scale = max(axisLength, max|X|)``. Absorbs the ``float32`` round-off
         of coordinates stored in f5 files.
+    spanDir : array_like, optional
+        Span direction the cut planes are perpendicular to. ``None``
+        (default) takes the global axis along which the axis vertices have
+        the largest extent, ignoring the vertical direction; the f5 front
+        ends pass the direction the axis was deduced with. The sense is
+        always taken from root to tip of the axis.
 
     Returns
     -------
@@ -655,27 +887,31 @@ def computeVMT(
     ------
     ValueError
         On inconsistent shapes, a degenerate axis, a vertical direction
-        parallel to an axis segment, or non-finite input.
+        parallel to an axis segment, a span direction along which the axis
+        has no extent, or non-finite input.
     """
     X, F, M = _checkNodalArrays(X, F, M, nodeMask)
     verticalDir = _checkDirection("verticalDir", verticalDir)
     starts, d, segLen, tangents, sAxis, cleanPts = _prepareAxis(axisPts)
     axisLength = float(sAxis[-1])
     numSeg = len(segLen)
+    # The frames first, so that a vertical direction along the axis is
+    # reported as such rather than as a missing span extent
+    frames = [_localFrame(verticalDir, t, j) for j, t in enumerate(tangents)]
+    spanHat = _cutDirection(cleanPts, verticalDir, spanDir)
 
-    nodeS = _projectToPolyline(X, starts, d, segLen, sAxis)
-    if X.shape[0] > 1 and np.ptp(nodeS) < 1e-6 * axisLength:
+    nodeSpan = (X - cleanPts[0]) @ spanHat
+    if X.shape[0] > 1 and np.ptp(nodeSpan) < 1e-6 * axisLength:
         warnings.warn(
-            "all nodes project to the same point of the beam axis; check that the "
-            "axis runs along the structure",
+            "all nodes have the same coordinate along the span direction "
+            f"{spanHat.tolist()}; check that the axis runs along the structure",
             stacklevel=2,
         )
     stationS = _makeStations(axisLength, numStations, stations, stationMode)
     tol = stationTol * max(axisLength, float(np.abs(X).max()))
 
     rows = []
-    for j, (start, t) in enumerate(zip(starts, tangents, strict=True)):
-        v, b = _localFrame(verticalDir, t, j)
+    for j, (start, t, (v, b)) in enumerate(zip(starts, tangents, frames, strict=True)):
         globalToLocal = np.array([t, b, v])
         s0, s1 = sAxis[j], sAxis[j + 1]
         # Stations inside the segment. The segment ends are evaluated as well:
@@ -688,8 +924,8 @@ def computeVMT(
             segmentS.append(s1)
         for s in segmentS:
             xs = start + (s - s0) * t
-            # Free body of every node projecting outboard of the station
-            outboard = nodeS > s + tol
+            # Free body of every node beyond the cut plane through the station
+            outboard = nodeSpan > float((xs - cleanPts[0]) @ spanHat) + tol
             Fk = F[outboard].sum(axis=0)
             Mk = M[outboard].sum(axis=0)
             Mk += np.cross(X[outboard] - xs, F[outboard]).sum(axis=0)
@@ -709,10 +945,11 @@ def computeVMT(
         tangent=columns[7],
         bendingAxis=columns[8],
         verticalAxis=columns[9],
-        nodeS=nodeS,
+        nodeSpan=nodeSpan,
         axisPoints=cleanPts,
         axisLength=axisLength,
         verticalDir=verticalDir / np.linalg.norm(verticalDir),
+        spanDir=spanHat,
     )
 
 
@@ -728,14 +965,18 @@ def _loadCase(source, components, includeReactions):
     return data, X, F, M, reactionMask, elemMask, nodeMask
 
 
-def _deduceAxisForCase(X, nodeMask, reactionMask, verticalDir, kwargs, **axisOptions):
-    """Deduce the axis of a loaded case; the supports mark the root."""
+def _deduceAxisForCase(data, X, elemMask, nodeMask, reactionMask, **axisOptions):
+    """
+    Deduce the axis of a loaded case.
+
+    The supports mark the root and the median element edge length sizes
+    the sampling windows. Returns the axis vertices and the span direction.
+    """
     return deduceVMTAxis(
         X,
-        verticalDir=verticalDir,
         nodeMask=nodeMask,
         rootMask=reactionMask,
-        stationMode=kwargs.get("stationMode", "endpoint"),
+        nodeSpacing=_elementEdgeLength(data, elemMask),
         **axisOptions,
     )
 
@@ -750,6 +991,7 @@ def computeVMTFromF5(
     spanDir=None,
     chordFraction=0.5,
     chordDir=None,
+    angleTol=3.0,
     **kwargs,
 ):
     """
@@ -762,8 +1004,7 @@ def computeVMTFromF5(
     axisPts : array_like, optional
         Beam axis vertices from root to tip, shape ``(npts, 3)``. ``None``
         (default) deduces the axis from the selected nodes with
-        :func:`deduceVMTAxis` and places the stations at its vertices unless
-        ``stations`` is given.
+        :func:`deduceVMTAxis`.
     verticalDir : array_like
         Vertical direction, default ``(0, 0, -1)``.
     numStations : int
@@ -773,7 +1014,11 @@ def computeVMTFromF5(
     includeReactions : bool or None
         Whether to add support reactions: ``True`` requires them, ``False``
         ignores them and ``None`` (default) adds them when present.
-    spanDir, chordFraction, chordDir
+    spanDir : array_like, optional
+        Span direction the cut planes are perpendicular to, see
+        :func:`computeVMT`. When the axis is deduced it also orients the
+        deduction, and the deduced direction is used for the cuts.
+    chordFraction, chordDir, angleTol
         Passed to :func:`deduceVMTAxis` when ``axisPts`` is ``None``.
     **kwargs
         Passed to :func:`computeVMT` (``stations``, ``stationMode``,
@@ -787,18 +1032,18 @@ def computeVMTFromF5(
         source, components, includeReactions
     )
     if axisPts is None:
-        axisPts, stations, _ = _deduceAxisForCase(
+        axisPts, spanDir = _deduceAxisForCase(
+            data,
             X,
+            elemMask,
             nodeMask,
             reactionMask,
-            verticalDir,
-            kwargs,
+            verticalDir=verticalDir,
             spanDir=spanDir,
             chordFraction=chordFraction,
             chordDir=chordDir,
-            numStations=numStations,
+            angleTol=angleTol,
         )
-        kwargs.setdefault("stations", stations)
     result = computeVMT(
         X,
         F,
@@ -807,6 +1052,7 @@ def computeVMTFromF5(
         verticalDir=verticalDir,
         numStations=numStations,
         nodeMask=nodeMask,
+        spanDir=spanDir,
         **kwargs,
     )
     return replace(result, includeReactions=reactionMask is not None, elemMask=elemMask)
@@ -846,6 +1092,7 @@ def computeVMTCases(
     spanDir=None,
     chordFraction=0.5,
     chordDir=None,
+    angleTol=3.0,
     **kwargs,
 ):
     """
@@ -860,11 +1107,11 @@ def computeVMTCases(
         Beam axis vertices from root to tip, shape ``(npts, 3)``. ``None``
         (default) deduces the axis from the first case with
         :func:`deduceVMTAxis`; all cases share the same model and therefore
-        the same axis and stations.
+        the same axis.
     names : sequence of str, optional
         Case names; default to the file names without extension. Duplicates
         get a numeric suffix.
-    verticalDir, numStations, components, includeReactions, spanDir, chordFraction, chordDir, **kwargs
+    verticalDir, numStations, components, includeReactions, spanDir, chordFraction, chordDir, angleTol, **kwargs
         Passed to :func:`computeVMTFromF5`.
 
     Returns
@@ -877,22 +1124,22 @@ def computeVMTCases(
         raise ValueError("at least one f5 source is required")
     names = _caseNames(sources, names)
     if axisPts is None:
-        data, X, _, _, reactionMask, _, nodeMask = _loadCase(
+        data, X, _, _, reactionMask, elemMask, nodeMask = _loadCase(
             sources[0], components, includeReactions
         )
         sources[0] = data
-        axisPts, stations, _ = _deduceAxisForCase(
+        axisPts, spanDir = _deduceAxisForCase(
+            data,
             X,
+            elemMask,
             nodeMask,
             reactionMask,
-            verticalDir,
-            kwargs,
+            verticalDir=verticalDir,
             spanDir=spanDir,
             chordFraction=chordFraction,
             chordDir=chordDir,
-            numStations=numStations,
+            angleTol=angleTol,
         )
-        kwargs.setdefault("stations", stations)
     return {
         name: computeVMTFromF5(
             source,
@@ -901,6 +1148,7 @@ def computeVMTCases(
             numStations=numStations,
             components=components,
             includeReactions=includeReactions,
+            spanDir=spanDir,
             **kwargs,
         )
         for name, source in zip(names, sources, strict=True)
@@ -915,7 +1163,7 @@ def scaleVMTResult(result, forceScale=1.0, lengthScale=1.0):
     Return a copy of ``result`` with all forces and lengths multiplied by constants.
 
     This is a plain unit conversion of the numbers: forces are multiplied by
-    ``forceScale``, lengths (``s``, ``nodeS``, ``stationPoints``,
+    ``forceScale``, lengths (``s``, ``nodeSpan``, ``stationPoints``,
     ``axisPoints``, ``axisLength``) by ``lengthScale`` and moments by their
     product. For example a model in N and m is converted to kN and mm with
     ``forceScale=1e-3`` and ``lengthScale=1e3``. The accumulated length
@@ -953,7 +1201,7 @@ def scaleVMTResult(result, forceScale=1.0, lengthScale=1.0):
         force=result.force * forceScale,
         moment=result.moment * momentScale,
         stationPoints=result.stationPoints * lengthScale,
-        nodeS=result.nodeS * lengthScale,
+        nodeSpan=result.nodeSpan * lengthScale,
         axisPoints=result.axisPoints * lengthScale,
         axisLength=result.axisLength * lengthScale,
         lengthScale=result.lengthScale * lengthScale,
